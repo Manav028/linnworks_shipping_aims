@@ -2,21 +2,23 @@ import { ExtractedLabelInfo } from '../types/bulkLabel.types';
 
 type CourierType = 'fedex' | 'royalmail' | 'dpd' | 'unknown';
 
+const ALNUM = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+
 export class TextExtractor {
 
   private readonly courierMap: Record<string, CourierType> = {
-  '187cac9e-f3ba-4fc6-948a-a534dd45c6a3': 'fedex',
-  '5b4960d4-63da-4bc5-8bc0-c410a08cf9cc': 'royalmail',
-  '18bf41d0-3940-44c5-a6e2-37a080945134': 'royalmail',
-  'b492e4af-ccd2-4039-b762-41deab147e18': 'dpd',
-};
+    '187cac9e-f3ba-4fc6-948a-a534dd45c6a3': 'fedex',
+    '5b4960d4-63da-4bc5-8bc0-c410a08cf9cc': 'royalmail',
+    '18bf41d0-3940-44c5-a6e2-37a080945134': 'royalmail',
+    'b492e4af-ccd2-4039-b762-41deab147e18': 'dpd',
+  };
 
-private resolveCourier(courierServiceId?: string): CourierType {
-  if (!courierServiceId) return 'unknown';
-  return this.courierMap[courierServiceId.toLowerCase()] ?? 'unknown';
-}
+  private resolveCourier(courierServiceId?: string): CourierType {
+    if (!courierServiceId) return 'unknown';
+    return this.courierMap[courierServiceId.toLowerCase()] ?? 'unknown';
+  }
 
-  // Fedex
+  // FedEx
   extractFedExTrackingNumber(text: string): string | null {
     const fedexPattern = /(8\d{3})\s*(\d{4})\s*(\d{4})/;
     const match = text.match(fedexPattern);
@@ -29,13 +31,12 @@ private resolveCourier(courierServiceId?: string): CourierType {
     return match?.[1] ? match[1].trim() : null;
   }
 
-  // Royail Mail
+  // Royal Mail
   extractRoyalMailTrackingNumber(text: string): string | null {
-  
     const normalised = text.replace(/\s+/g, '');
     const patterns = [
-      /([A-Z]{2}\d{8}[A-Z]{2})/i,  
-      /([A-Z]{2}\d{9}[A-Z]{2})/i,  
+      /([A-Z]{2}\d{8}[A-Z]{2})/i,
+      /([A-Z]{2}\d{9}[A-Z]{2})/i,
     ];
     for (const pattern of patterns) {
       const match = normalised.match(pattern);
@@ -46,7 +47,6 @@ private resolveCourier(courierServiceId?: string): CourierType {
 
   extractRoyalMailOrderReference(text: string): string | null {
     const match = text.match(/Customer\s+Ref:\s*\d+\s*\/\s*(\d+)/i);
-    // const match = text.match(/Customer\s+Ref:\s*(\d+)/i);
     return match ? match[1].trim() : null;
   }
 
@@ -59,33 +59,72 @@ private resolveCourier(courierServiceId?: string): CourierType {
   }
 
   // DPD
-    /** DPD parcel number including check character, e.g. 15509741266563G */
-    /** DPD parcel number including check character, e.g. 15509741266563G */
+
+  /** ISO 7064 Mod 37,36 check character used by DPD parcel numbers */
+  private dpdCheckChar(digits: string): string {
+    const M = 36;
+    let p = M;
+    for (const c of digits) {
+      let s = (p + ALNUM.indexOf(c)) % M;
+      if (s === 0) s = M;
+      p = (s * 2) % (M + 1);
+    }
+    for (let i = 0; i < M; i++) if ((p + i) % M === 1) return ALNUM[i];
+    return '';
+  }
+
+  /** Undo common OCR digit confusions: O/Q/D -> 0, I/l/| -> 1 */
+  private ocrDigits(s: string): string {
+    return s.replace(/[OQD]/g, '0').replace(/[Il|]/g, '1');
+  }
+
+  /** DPD parcel number including check character, e.g. 15509741266563G */
   extractDpdTrackingNumber(text: string): string | null {
-    // 1) Everything between "Track Service" and the date (e.g. 19/11/26) is the tracking number
-    //    "Track   Service 1550   9741 2665 63G 19/11/26"  →  "15509741266563G"
+    const consignments = this.findDpdConsignmentCandidates(text);
+
+    // 1) Everything between "Track Service" and the date, if the label is laid out that way
     const afterLabel = text.match(
       /Track\s+Service\s+([\dA-Z\s]+?)\s+\d{1,2}\/\d{1,2}\/\d{2,4}/i
     );
     if (afterLabel) {
       const value = afterLabel[1].replace(/\s+/g, '').toUpperCase();
-      // 14 digits + 1 check character (letter or digit)
-      if (/^\d{14}[A-Z0-9]$/.test(value)) return value;
+      if (/^\d{14}[A-Z0-9]$/.test(value) && this.dpdCheckChar(value.slice(0, 14)) === value[14]) {
+        return value;
+      }
     }
 
-    // 2) Fallback: 4+4+4+2 digits + check char with any amount of spacing,
-    //    confirmed against the 10-digit consignment number on the label
-    const parcelPattern = /\b(\d{4})\s*(\d{4})\s*(\d{4})\s*(\d{2})([A-Z0-9])\b/gi;
-    const consignments = this.findDpdConsignmentCandidates(text);
+    // 2) 4+4+4+2 digits + check char, tolerant of OCR look-alikes (e.g. "6OL" for "60L"),
+    //    validated with the Mod 37,36 check char and preferably the consignment number
+    const D = '[0-9OQIl|]';
+    const parcelPattern = new RegExp(
+      `(?<![A-Za-z0-9])(${D}{4})\\s*(${D}{4})\\s*(${D}{4})\\s*(${D}{2})\\s?([A-Za-z0-9])(?![A-Za-z0-9])`,
+      'g'
+    );
 
-    let firstCandidate: string | null = null;
+    let firstValid: string | null = null;
     for (const m of text.matchAll(parcelPattern)) {
-      const digits = m[1] + m[2] + m[3] + m[4];
-      const tracking = digits + m[5].toUpperCase();
+      const digits = this.ocrDigits(m[1] + m[2] + m[3] + m[4]);
+      if (!/^\d{14}$/.test(digits)) continue;
+      const expected = this.dpdCheckChar(digits);
+      const printed = m[5].toUpperCase();
+      if (printed !== expected && this.ocrDigits(printed) !== expected) continue;
+      const tracking = digits + expected;
       if (consignments.has(digits.slice(4))) return tracking;
-      firstCandidate ??= tracking;
+      firstValid ??= tracking;
     }
-    return firstCandidate;
+    if (firstValid) return firstValid;
+
+    // 3) Last resort: depot prefix + consignment number, check char computed
+    for (const c of consignments) {
+      const spaced = c.split('').join('\\s*');
+      const m = text.match(new RegExp(`(?<!\\d)(\\d{4})\\s*${spaced}`));
+      if (m) {
+        const digits = m[1] + c;
+        return digits + this.dpdCheckChar(digits);
+      }
+    }
+
+    return null;
   }
 
   /** The "Ref" value printed next to the consignment number, e.g. 4459991 */
@@ -93,9 +132,9 @@ private resolveCourier(courierServiceId?: string): CourierType {
     const tracking = this.extractDpdTrackingNumber(text);
     const consignment = tracking ? tracking.slice(4, 14) : null; // 10-digit consignment
 
-    // 1) Ref value directly follows the consignment number
+    // 1) Ref value directly follows the consignment number (optionally with "Ref" between)
     if (consignment) {
-      const afterConsignment = new RegExp(`\\b${consignment}\\s+(\\d{3,12})\\b`);
+      const afterConsignment = new RegExp(`\\b${consignment}\\s+(?:Ref[\\s:\\uFF1A-]*)?(\\d{3,12})\\b`, 'i');
       const m = text.match(afterConsignment);
       if (m) return m[1];
     }
@@ -113,12 +152,17 @@ private resolveCourier(courierServiceId?: string): CourierType {
     return null;
   }
 
-   extractDpdRecipientName(text: string): string | null {
+  extractDpdRecipientName(text: string): string | null {
+    // 1) "Contact <NAME> Sender" — present on DPD labels even when OCR scrambles the top
+    const flatContact = text.replace(/\s+/g, ' ');
+    const contact = flatContact.match(/\bContact\s+([A-Z][A-Z .'\-&]{1,49}?)\s+Sender\b/i);
+    if (contact) return contact[1].trim();
+
+    // 2) First line of the address block
     const lines = text
       .split(/\r?\n/)
       .map(l => l.trim())
       .filter(l => l.length > 0)
-      // skip browser print headers/footers and URLs
       .filter(l => !/^\d{1,2}\/\d{1,2}\/\d{2,4},/.test(l) && !/^https?:\/\//i.test(l));
 
     if (lines.length > 1) {
@@ -128,7 +172,7 @@ private resolveCourier(courierServiceId?: string): CourierType {
       }
     }
 
-    // Fallback for text without line breaks: leading words before the address starts
+    // 3) Text without line breaks: leading words before the address starts
     const flat = text
       .replace(/\s+/g, ' ')
       .replace(/^\s*\d{1,2}\/\d{1,2}\/\d{2,4},\s*\d{1,2}:\d{2}\s*[AP]M\s+Document\s*/i, '')
@@ -140,14 +184,18 @@ private resolveCourier(courierServiceId?: string): CourierType {
   }
 
   private findDpdConsignmentCandidates(text: string): Set<string> {
-    return new Set(Array.from(text.matchAll(/\b(\d{10})\b/g), m => m[1]));
+    const set = new Set<string>();
+    const labelled = text.match(/Consignment[\s:=\uFF1A-]*(\d{10})\b/i);
+    if (labelled) set.add(labelled[1]); // labelled one first, so it wins in fallback 3
+    for (const m of text.matchAll(/\b(\d{10})\b/g)) set.add(m[1]);
+    return set;
   }
 
   calculateConfidence(data: Partial<ExtractedLabelInfo>): number {
     let confidence = 0;
     if (data.trackingNumber) confidence += 50;
-    if (data.orderReference)  confidence += 40;
-    if (data.recipientName)   confidence += 10;
+    if (data.orderReference) confidence += 40;
+    if (data.recipientName)  confidence += 10;
     return Math.min(confidence, 100);
   }
 
@@ -156,17 +204,19 @@ private resolveCourier(courierServiceId?: string): CourierType {
 
     let trackingNumber: string | null = null;
     let orderReference: string | null = null;
+    let recipientName: string | null = null;
 
     switch (courier) {
       case 'royalmail':
         trackingNumber = this.extractRoyalMailTrackingNumber(text);
         orderReference = this.extractRoyalMailOrderReference(text);
         break;
-      
+
       case 'dpd':
         trackingNumber = this.extractDpdTrackingNumber(text);
         orderReference = this.extractDpdOrderReference(text);
-      break;
+        recipientName  = this.extractDpdRecipientName(text);
+        break;
 
       case 'fedex':
       default:
@@ -175,12 +225,12 @@ private resolveCourier(courierServiceId?: string): CourierType {
         break;
     }
 
-    const recipientName = this.extractRecipientName(text);
+    recipientName ??= this.extractRecipientName(text);
 
     const info: ExtractedLabelInfo = {
-      trackingNumber:  trackingNumber  ?? '',
-      orderReference:  orderReference  ?? '',
-      recipientName:   recipientName   ?? undefined,
+      trackingNumber: trackingNumber ?? '',
+      orderReference: orderReference ?? '',
+      recipientName:  recipientName  ?? undefined,
       confidence: 0,
     };
 
